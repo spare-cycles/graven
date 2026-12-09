@@ -1,0 +1,69 @@
+# The gate on every pull request and on each push to main: typecheck, lint, unit tests, the integration suite
+# against PostgreSQL 18 and MariaDB 10.6, and the build. Replaces .github/workflows/ci.yml's `check` job.
+#
+# The two databases are Woodpecker services reached by name (postgres:5432, mariadb:3306) instead of the compose
+# file's published ports 55433 and 53306; compose.yaml stays for local runs. Services start in parallel with the
+# steps and are not waited for, so `wait for databases` polls both TCP ports first (neither image opens its port
+# before its initialisation is done). The postgres service runs without fsync: a throwaway database needs no
+# durability.
+when:
+  - event: pull_request
+  - event: push
+    branch: main
+  - event: manual
+
+variables:
+  - &bun_image "oven/bun:1.4.2"
+
+steps:
+  - name: install
+    image: *bun_image
+    commands:
+      - bun install --frozen-lockfile
+
+  - name: check
+    image: *bun_image
+    when:
+      - status: [success, failure]
+    commands:
+      - bun run check
+
+  - name: wait for databases
+    image: *bun_image
+    when:
+      - status: [success, failure]
+    commands:
+      - bash .woodpecker/scripts/wait-for-databases.sh
+
+  - name: integration tests
+    image: *bun_image
+    environment:
+      GRAVEN_POSTGRES_URL: postgres://graven:graven@postgres:5432/graven
+      GRAVEN_MYSQL_URL: mysql://root:graven@mariadb:3306/graven
+    when:
+      - status: [success, failure]
+    commands:
+      - bun run test:integration
+
+  - name: build
+    image: *bun_image
+    when:
+      - status: [success, failure]
+    commands:
+      - bun run build
+
+services:
+  - name: postgres
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: graven
+      POSTGRES_PASSWORD: graven
+      POSTGRES_DB: graven
+    commands:
+      - docker-entrypoint.sh postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+
+  - name: mariadb
+    image: mariadb:10.6
+    environment:
+      MARIADB_ROOT_PASSWORD: graven
+      MARIADB_DATABASE: graven
