@@ -1,0 +1,113 @@
+# Releases on each push to main with the changesets flow. Pending changesets: `bun run version` and a "Version
+# Packages" pull request from changeset-release/main. None pending (that pull request was merged): publish every
+# package whose version npm lacks, in dependency order, then tag and create a GitHub release per package. Replaces
+# .github/workflows/ci.yml's `release` job (changesets/action with version-script `bun run version` and
+# publish-script `bun run release`, i.e. scripts/publish.ts).
+#
+# What differs from the GitHub job. It published with NPM_TOKEN alone; the npm account now requires 2FA, so `bun publish` takes a one-time code made from the org secret `npm_totp_uri`, one fresh code per package.
+# scripts/publish.ts is therefore not run: it calls `bun publish` without a code and with the token in reach of
+# the build; the package order still comes from scripts/packages.ts and the registry check is the same one
+# (published or not), made with curl. changesets/action made the pull request and the tags with
+# GITHUB_TOKEN; here `release_token` does, and `gh` makes them (pull request, releases).
+# Steps, each seeing only the secrets it needs (org-level, events push and manual):
+#   tools         bun at the packageManager pin, in the workspace: the node image has npm but no bun.
+#   install       `bun install --frozen-lockfile`: no secret.
+#   plan          no secret: `version` or `publish` (see scripts/release-plan.sh).
+#   version       no secret: `bun run version` runs the changesets CLI, i.e. dependency code.
+#   pull request  release_token: commits, force-pushes changeset-release/main, opens or updates the pull request.
+#   pack          no secret: builds, then packs each unpublished package into a tarball.
+#   publish       npm_token (granular token that does not bypass 2FA) and npm_totp_uri: uploads the tarballs with
+#                 codes that .woodpecker/scripts/totp.py makes immediately before each. No package or dependency
+#                 code runs there, and nothing is printed.
+#   github release  release_token: tag and release per package, as changesets/action did.
+# `npm_token` expires on 2027-03-09: re-create it then (an expired token fails the publish step, loudly).
+#
+# Recovery: every step is idempotent, so re-running the failed pipeline repairs a publish that stopped halfway
+# (the packages npm has are skipped) and the releases the run missed. A pipeline that cannot be re-run (its commit is
+# no longer main's head) is replaced by a manual run on main with PUBLISH_ONLY=1: it skips the version flow even
+# while changesets are pending and publishes whatever npm lacks.
+# A manual run with DRY_RUN=1, on any branch, pushes, publishes and creates nothing. With changesets pending it
+# runs `bun run version` and the git commit. Whatever the mode, it packs both packages as 0.0.0-dryrun.<n> and runs
+# `bun publish --dry-run` with the real credentials (`npm whoami` and a real one-time code), and checks
+# release_token's write access with `git push --dry-run`.
+#
+# Woodpecker runs the workflows of a commit in parallel: depends_on keeps a red tree from being published (the old
+# `release` job had `needs: check`). The old `github.repository == 'spare-cycles/graven'` guard and the `release`
+# concurrency group are gone: secrets are not given to a fork's pipelines, and every step is idempotent.
+#
+# The clone takes full history and tags: github-release.sh finds the commit that set a version with `git log -S`.
+when:
+  - event: push
+    branch: main
+  - event: manual
+
+depends_on: [check]
+
+variables:
+  - &node_image "node:24-bookworm"
+
+clone:
+  git:
+    image: woodpeckerci/plugin-git
+    settings:
+      partial: false
+      depth: 0
+      tags: true
+
+steps:
+  - name: tools
+    image: *node_image
+    commands:
+      - bash .woodpecker/scripts/tools.sh
+
+  - name: install
+    image: *node_image
+    commands:
+      - export PATH="$CI_WORKSPACE/.ci/bin:$PATH"
+      - bun install --frozen-lockfile
+
+  - name: plan
+    image: *node_image
+    commands:
+      - bash .woodpecker/scripts/release-plan.sh
+
+  - name: version
+    image: *node_image
+    commands:
+      - bash .woodpecker/scripts/release-version.sh
+
+  - name: pull request
+    image: *node_image
+    environment:
+      GH_TOKEN:
+        from_secret: release_token
+    commands:
+      - bash .woodpecker/scripts/release-pr.sh
+
+  - name: pack
+    image: *node_image
+    commands:
+      - bash .woodpecker/scripts/npm-pack.sh
+
+  - name: publish
+    image: *node_image
+    environment:
+      NPM_TOKEN:
+        from_secret: npm_token
+      NPM_TOTP_URI:
+        from_secret: npm_totp_uri
+    commands:
+      - |-
+        set -eu
+        case "$${DRY_RUN:-}" in
+          ''|0|false) bash .woodpecker/scripts/npm-publish.sh ;;
+          *) bash .woodpecker/scripts/npm-publish.sh --dry-run ;;
+        esac
+
+  - name: github release
+    image: *node_image
+    environment:
+      GH_TOKEN:
+        from_secret: release_token
+    commands:
+      - bash .woodpecker/scripts/github-release.sh

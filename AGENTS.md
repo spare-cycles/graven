@@ -48,5 +48,5 @@ Update the package list in all of:
 
 ## Release
 - Never bump `version` by hand; add a changeset (`bun run changeset`). Both packages share one version (`fixed`).
-- Push to `main` opens/updates the "Version Packages" PR; merging it publishes to npm (`.github/workflows/ci.yml` `release` job).
-- Publishing goes through `scripts/publish.ts`; never `changeset publish` (npm ships `workspace:*` verbatim).
+- Push to `main` opens/updates the "Version Packages" PR; merging it publishes to npm (`.woodpecker/release.yaml`; secrets and recovery: its header comment). CI is Woodpecker: `.woodpecker/check.yaml` gates every PR and push to `main`.
+- Publish with `bun pm pack` / `bun publish` (CI: `.woodpecker/scripts/npm-pack.sh`, `npm-publish.sh`; by hand: `scripts/publish.ts`); never `changeset publish` (npm ships `workspace:*` verbatim). CI skips `scripts/publish.ts` because the npm account needs a one-time code per upload.
